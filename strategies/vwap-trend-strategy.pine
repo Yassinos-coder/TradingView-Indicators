@@ -1,0 +1,182 @@
+//@version=6
+// VWAP Trend Trading, after Zarattini & Aziz (2023), SSRN 4631351.
+//
+// Paper rules
+//  - VWAP from regular hours only (09:30-16:00 New York), typical price = hlc3.
+//  - Candle closes above VWAP: long. Closes below: reverse to short.
+//  - Flat at 16:00. Tested on QQQ/TQQQ 1-minute, 2018 to 28 Sep 2023, no slippage.
+//
+// Additions (not from the paper's tests, so prove them yourself)
+//  - A buffer around VWAP to reduce whipsaw, a midday pause (the paper only
+//    suggests it), a trade cap, a daily loss limit, and optional opening-range
+//    and daily-trend agreement.
+//
+// Signals are decided on the candle close and filled at the next candle's open.
+// The paper trades very often: results depend heavily on commission and slippage.
+strategy("VWAP Trend [Paper + Filters]", shorttitle = "VWAP Trend", overlay = true,
+     initial_capital = 25000, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.75,
+     slippage = 1, margin_long = 5, margin_short = 5)
+
+// ─── Inputs ─────────────────────────────────────────────────────────────────
+const string NY = "America/New_York"
+
+string G1 = "Rules"
+string presetInput = input.string("Fewer trades", "Preset", options = ["Paper", "Fewer trades", "Custom"], group = G1)
+float  bandInput   = input.float(0.05, "Custom buffer (x daily ATR)", minval = 0.0, step = 0.01, group = G1)
+bool   middayInput = input.bool(true, "Custom: stay flat 12:00-15:00", group = G1)
+int    capInput    = input.int(6, "Custom: max entries per day (0 = no limit)", minval = 0, group = G1)
+
+string G2 = "Agreement filters"
+bool useOrbInput   = input.bool(false, "Only with the 30 min opening range breakout", group = G2, tooltip = "Longs only above the 09:30-10:00 high, shorts only below the low.")
+bool useTrendInput = input.bool(false, "Only with the daily trend", group = G2)
+int  trendLenInput = input.int(20, "Daily average length", minval = 2, group = G2)
+
+string G3 = "Risk and size"
+float  dllInput     = input.float(0, "Daily loss limit ($, 0 = off)", minval = 0, group = G3)
+string sizeInput    = input.string("Fixed quantity", "Sizing", options = ["Fixed quantity", "Percent of equity"], group = G3)
+float  fixedInput   = input.float(1, "Fixed quantity", minval = 0.01, group = G3)
+float  percentInput = input.float(100, "Percent of equity (paper: 100)", minval = 1, group = G3)
+float  stepInput    = input.float(1, "Quantity step (shares/futures 1, CFD 0.01)", minval = 0.001, group = G3)
+
+string G4 = "Test period"
+string periodInput = input.string("All", "Period", options = ["All", "Paper's period", "After the paper"], group = G4)
+
+// ─── Settings ───────────────────────────────────────────────────────────────
+float bandMult   = switch presetInput
+    "Paper"        => 0.0
+    "Fewer trades" => 0.05
+    => bandInput
+bool  skipMidday = presetInput == "Custom" ? middayInput : presetInput == "Fewer trades"
+int   maxEntries = presetInput == "Custom" ? capInput : presetInput == "Fewer trades" ? 6 : 0
+
+const int OPEN_MIN  = 570
+const int CLOSE_MIN = 960
+int tfMin = int(timeframe.in_seconds() / 60)
+
+if not timeframe.isintraday or tfMin < 1 or tfMin > 30
+    runtime.error("Use a 1 to 30 minute chart.")
+if useOrbInput and 30 % tfMin != 0
+    runtime.error("The opening range filter needs a timeframe that divides 30 minutes.")
+
+[prevClose, dailyAvg, dailyAtr] = request.security(syminfo.tickerid, "D", [close[1], ta.sma(close, trendLenInput)[1], ta.atr(14)[1]], lookahead = barmerge.lookahead_on)
+
+// ─── Session VWAP and opening range ─────────────────────────────────────────
+int  nyMin    = hour(time, NY) * 60 + minute(time, NY)
+int  closeMin = nyMin + tfMin
+bool newDay   = ta.change(dayofmonth(time, NY)) != 0
+bool inRth    = nyMin >= OPEN_MIN and nyMin < CLOSE_MIN
+
+var float cumPV        = 0.0
+var float cumVol       = 0.0
+var float orHigh       = na
+var float orLow        = na
+var int   entriesToday = 0
+var float dayNet       = 0.0
+var bool  dayLocked    = false
+
+if newDay
+    cumPV        := 0.0
+    cumVol       := 0.0
+    orHigh       := na
+    orLow        := na
+    entriesToday := 0
+    dayNet       := strategy.netprofit
+    dayLocked    := false
+
+if inRth
+    cumPV  += hlc3 * nz(volume)
+    cumVol += nz(volume)
+
+if inRth and nyMin < OPEN_MIN + 30
+    orHigh := na(orHigh) ? high : math.max(orHigh, high)
+    orLow  := na(orLow) ? low : math.min(orLow, low)
+
+float vwap    = inRth and cumVol > 0 ? cumPV / cumVol : na
+float band    = bandMult * nz(dailyAtr)
+bool  orReady = closeMin >= OPEN_MIN + 30
+
+// ─── Signal conditions ──────────────────────────────────────────────────────
+inWindow(int m) =>
+    m > OPEN_MIN and m < CLOSE_MIN and (not skipMidday or m < 720 or m >= 900)
+
+bool inPeriod = switch periodInput
+    "Paper's period"  => time >= timestamp("02 Jan 2018 00:00 -0500") and time < timestamp("29 Sep 2023 00:00 -0400")
+    "After the paper" => time >= timestamp("29 Sep 2023 00:00 -0400")
+    => true
+
+if dllInput > 0 and strategy.netprofit + strategy.openprofit - dayNet <= -dllInput
+    dayLocked := true
+
+// newDay only matters for a carried position: on a regular-hours chart it is also the 09:30 bar.
+bool sessionEnd = closeMin >= CLOSE_MIN or session.islastbar_regular or (newDay and strategy.position_size != 0)
+bool active     = inPeriod and inRth and inWindow(closeMin) and not dayLocked and not sessionEnd
+bool canOpen    = active and inWindow(closeMin + tfMin) and (maxEntries == 0 or entriesToday < maxEntries)
+
+bool above = close > vwap + band
+bool below = close < vwap - band
+
+bool longOk  = (not useOrbInput or (orReady and close > orHigh)) and (not useTrendInput or prevClose > dailyAvg)
+bool shortOk = (not useOrbInput or (orReady and close < orLow)) and (not useTrendInput or prevClose < dailyAvg)
+
+float rawQty = sizeInput == "Fixed quantity" ? fixedInput : strategy.equity * percentInput / 100 / (close * syminfo.pointvalue)
+float qty    = math.floor(rawQty / stepInput) * stepInput
+
+// ─── Orders ─────────────────────────────────────────────────────────────────
+bool buySignal  = false
+bool sellSignal = false
+bool exitSignal = false
+
+if not active
+    if strategy.position_size != 0
+        exitSignal := true
+        strategy.close_all(comment = dayLocked ? "Loss limit" : "Time", immediately = true)
+else if above and strategy.position_size <= 0
+    if canOpen and longOk and qty > 0
+        buySignal    := true
+        entriesToday += 1
+        strategy.entry("Long", strategy.long, qty = qty)
+    else if strategy.position_size < 0
+        exitSignal := true
+        strategy.close_all(comment = "Crossed VWAP")
+else if below and strategy.position_size >= 0
+    if canOpen and shortOk and qty > 0
+        sellSignal   := true
+        entriesToday += 1
+        strategy.entry("Short", strategy.short, qty = qty)
+    else if strategy.position_size > 0
+        exitSignal := true
+        strategy.close_all(comment = "Crossed VWAP")
+
+// ─── Visuals ────────────────────────────────────────────────────────────────
+plot(vwap, "VWAP", color = color.orange, linewidth = 2, style = plot.style_linebr)
+plot(band > 0 ? vwap + band : na, "Upper buffer", color = color.new(color.teal, 60), style = plot.style_linebr)
+plot(band > 0 ? vwap - band : na, "Lower buffer", color = color.new(color.red, 60), style = plot.style_linebr)
+plotshape(buySignal, "Buy", shape.labelup, location.belowbar, color.teal, text = "BUY", textcolor = color.white, size = size.tiny)
+plotshape(sellSignal, "Sell", shape.labeldown, location.abovebar, color.red, text = "SELL", textcolor = color.white, size = size.tiny)
+plotshape(exitSignal, "Exit", shape.xcross, location.abovebar, color.gray, size = size.tiny)
+
+var table panel = table.new(position.top_right, 2, 6, bgcolor = color.new(color.black, 20), border_width = 1)
+
+row(int r, string name, string value) =>
+    table.cell(panel, 0, r, name, text_color = color.silver, text_halign = text.align_left)
+    table.cell(panel, 1, r, value, text_color = color.white, text_halign = text.align_right)
+
+if barstate.islast
+    int   n       = strategy.closedtrades
+    float winRate = n > 0 ? 100.0 * strategy.wintrades / n : 0.0
+    float pf      = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    row(0, "Preset / period", presetInput + " / " + periodInput)
+    row(1, "Trades / win %", str.tostring(n) + " / " + str.tostring(winRate, "#.#"))
+    row(2, "Profit factor", na(pf) ? "-" : str.tostring(pf, "#.##"))
+    row(3, "Net ($)", str.tostring(strategy.netprofit, "#"))
+    row(4, "Max drawdown ($)", str.tostring(strategy.max_drawdown, "#"))
+    row(5, "Average net per trade ($)", n > 0 ? str.tostring(strategy.netprofit / n, "#.##") : "-")
+
+// ─── Alerts ─────────────────────────────────────────────────────────────────
+if buySignal
+    alert("VWAP BUY " + syminfo.ticker, alert.freq_once_per_bar_close)
+if sellSignal
+    alert("VWAP SELL " + syminfo.ticker, alert.freq_once_per_bar_close)
+if exitSignal
+    alert("VWAP EXIT " + syminfo.ticker, alert.freq_once_per_bar_close)

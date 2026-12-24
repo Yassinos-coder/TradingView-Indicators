@@ -1,0 +1,246 @@
+//@version=6
+// Opening Range Breakout (ORB) for Nasdaq (MNQ / NQ / NAS100)
+//
+// Rules
+//  - Build the high/low of the first N minutes after 09:30 New York.
+//  - Buy stop at the high, sell stop at the low. First fill cancels the other.
+//  - Stop and target are multiples of the range width, measured from the fill.
+//  - One trade per day, flat by the exit time.
+//
+// Notes
+//  - Chart timeframe must be intraday and divide the range length (1, 3, 5, 15, 30 min).
+//  - The evaluation-account counter is an approximation of prop-firm rules, checked
+//    on chart bars. Verify the current rules of your firm before relying on it.
+//  - A backtest is not evidence of future profit. Tune on "In-sample" only and
+//    look at "Out-of-sample" once.
+//  - Keep the chart on the exchange's normal (not Heikin Ashi / Renko) candles.
+strategy("ORB Nasdaq [Holdout + Prop Sim]", shorttitle = "ORB NQ", overlay = true,
+     initial_capital = 50000, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.75,
+     slippage = 2, margin_long = 5, margin_short = 5,
+     use_bar_magnifier = true)
+
+// ─── Inputs ─────────────────────────────────────────────────────────────────
+const string NY = "America/New_York"
+
+string G1 = "Setup"
+string presetInput = input.string("Original (1x stop, 2x target)", "Preset", options = ["Original (1x stop, 2x target)", "Reel winner (2x stop, 2.5x target)", "Custom"], group = G1)
+int    rangeInput  = input.int(30, "Opening range (minutes)", minval = 5, step = 5, group = G1)
+float  stopInput   = input.float(1.0, "Custom stop (x range)", minval = 0.1, step = 0.1, group = G1)
+float  targetInput = input.float(2.0, "Custom target (x range)", minval = 0.1, step = 0.1, group = G1)
+string entryInput  = input.string("Stop order at range edge", "Entry", options = ["Stop order at range edge", "Bar close beyond range"], group = G1)
+string sideInput   = input.string("Both", "Direction", options = ["Both", "Long only", "Short only"], group = G1)
+
+string G2 = "Time (New York)"
+int cutHourInput  = input.int(14, "No new entries after: hour", minval = 9, maxval = 16, group = G2)
+int cutMinInput   = input.int(30, "No new entries after: minute", minval = 0, maxval = 59, group = G2)
+int exitHourInput = input.int(14, "Flat by: hour", minval = 10, maxval = 16, group = G2)
+int exitMinInput  = input.int(30, "Flat by: minute", minval = 0, maxval = 59, group = G2)
+
+string G3 = "Filters (off by default, test one at a time)"
+bool  useTrendInput = input.bool(false, "Trade only with the daily trend", group = G3, tooltip = "Longs only if yesterday's close is above its daily average, shorts only if below.")
+int   trendLenInput = input.int(20, "Daily average length", minval = 2, group = G3)
+bool  useWidthInput = input.bool(false, "Skip unusually narrow or wide ranges", group = G3)
+float minWidthInput = input.float(0.2, "Min range (x daily ATR)", minval = 0.0, step = 0.05, group = G3)
+float maxWidthInput = input.float(0.8, "Max range (x daily ATR)", minval = 0.05, step = 0.05, group = G3)
+
+string G4 = "Position size"
+string sizeInput    = input.string("Fixed $ risk", "Sizing", options = ["Fixed $ risk", "Fixed quantity"], group = G4)
+float  riskInput    = input.float(500, "Risk per trade ($)", minval = 1, step = 50, group = G4)
+float  fixedInput   = input.float(1, "Fixed quantity", minval = 0.01, group = G4)
+float  qtyStepInput = input.float(1, "Quantity step (futures 1, CFD 0.01)", minval = 0.001, group = G4)
+float  maxQtyInput  = input.float(10, "Max quantity", minval = 0.01, group = G4)
+
+string G5 = "Test period"
+string periodInput = input.string("All", "Period", options = ["All", "In-sample (before lock date)", "Out-of-sample (after lock date)"], group = G5, tooltip = "Switch to In-sample before tuning anything. If it shows no trades, your chart history does not reach the lock date.")
+int    lockInput   = input.time(timestamp("24 Dec 2024 00:00 -0500"), "Lock date", group = G5)
+
+string G6 = "Evaluation account simulation"
+float passInput = input.float(3000, "Profit target ($)", minval = 1, group = G6)
+float mllInput  = input.float(2000, "Trailing max loss, end of day ($)", minval = 1, group = G6)
+float dllInput  = input.float(1000, "Daily loss limit ($, 0 = off)", minval = 0, group = G6)
+
+// ─── Derived settings ───────────────────────────────────────────────────────
+float stopMult   = switch presetInput
+    "Original (1x stop, 2x target)"      => 1.0
+    "Reel winner (2x stop, 2.5x target)" => 2.0
+    => stopInput
+float targetMult = switch presetInput
+    "Original (1x stop, 2x target)"      => 2.0
+    "Reel winner (2x stop, 2.5x target)" => 2.5
+    => targetInput
+int rangeMin = presetInput == "Custom" ? rangeInput : 30
+
+int tfMin    = int(timeframe.in_seconds() / 60)
+int openMin  = 9 * 60 + 30
+int rangeEnd = openMin + rangeMin
+int cutMin   = cutHourInput * 60 + cutMinInput
+int exitMin  = exitHourInput * 60 + exitMinInput
+
+if not timeframe.isintraday or tfMin < 1 or rangeMin % tfMin != 0
+    runtime.error("Use an intraday chart whose timeframe divides the opening range (for a 30 min range: 1, 3, 5, 15 or 30).")
+
+// ─── Daily context (previous completed day only, no repainting) ─────────────
+[prevClose, dailyAvg, dailyAtr] = request.security(syminfo.tickerid, "D", [close[1], ta.sma(close, trendLenInput)[1], ta.atr(14)[1]], lookahead = barmerge.lookahead_on)
+
+// ─── Opening range ──────────────────────────────────────────────────────────
+int  nyMin    = hour(time, NY) * 60 + minute(time, NY)
+int  closeMin = nyMin + tfMin
+bool newDay   = ta.change(dayofmonth(time, NY)) != 0
+
+var float rangeHigh = na
+var float rangeLow  = na
+var bool  sawOpen   = false
+var int   tradeBase = 0
+var float dayNet    = 0.0
+var bool  dayLocked = false
+var int   skipped   = 0
+var bool  dayCounted = false
+
+if newDay
+    rangeHigh  := na
+    rangeLow   := na
+    sawOpen    := false
+    tradeBase  := strategy.closedtrades + strategy.opentrades
+    dayNet     := strategy.netprofit
+    dayLocked  := false
+    dayCounted := false
+
+// Days with a missing 09:30 bar are skipped rather than traded on a partial range.
+if nyMin == openMin
+    sawOpen := true
+
+if sawOpen and nyMin >= openMin and nyMin < rangeEnd
+    rangeHigh := na(rangeHigh) ? high : math.max(rangeHigh, high)
+    rangeLow  := na(rangeLow) ? low : math.min(rangeLow, low)
+
+bool  rangeReady = sawOpen and not na(rangeHigh) and nyMin >= openMin and closeMin >= rangeEnd
+float width      = rangeHigh - rangeLow
+
+// ─── Filters and sizing ─────────────────────────────────────────────────────
+bool inPeriod = switch periodInput
+    "In-sample (before lock date)"    => time < lockInput
+    "Out-of-sample (after lock date)" => time >= lockInput
+    => true
+
+bool widthOk = not useWidthInput or (width >= minWidthInput * dailyAtr and width <= maxWidthInput * dailyAtr)
+bool longOk  = sideInput != "Short only" and (not useTrendInput or prevClose > dailyAvg)
+bool shortOk = sideInput != "Long only" and (not useTrendInput or prevClose < dailyAvg)
+
+int   stopTicks   = rangeReady ? int(math.max(1, math.round(width * stopMult / syminfo.mintick))) : na
+int   targetTicks = rangeReady ? int(math.max(1, math.round(width * targetMult / syminfo.mintick))) : na
+float riskPerUnit = stopTicks * syminfo.mintick * syminfo.pointvalue
+float rawQty      = sizeInput == "Fixed quantity" ? fixedInput : riskInput / riskPerUnit
+float qty         = math.min(math.floor(rawQty / qtyStepInput) * qtyStepInput, maxQtyInput)
+
+// ─── Evaluation account simulation ──────────────────────────────────────────
+var float acctBase  = 0.0
+var float acctPeak  = 0.0
+var int   passed    = 0
+var int   blown     = 0
+var bool  resetAcct = false
+
+if resetAcct and strategy.position_size == 0
+    acctBase  := strategy.netprofit
+    acctPeak  := 0.0
+    dayNet    := strategy.netprofit
+    resetAcct := false
+
+// Worst open P&L inside this bar, so limits are not judged on the close alone.
+float worstOpen = 0.0
+if strategy.position_size > 0
+    worstOpen := (low - strategy.position_avg_price) * strategy.position_size * syminfo.pointvalue
+else if strategy.position_size < 0
+    worstOpen := (high - strategy.position_avg_price) * strategy.position_size * syminfo.pointvalue
+
+if newDay
+    acctPeak := math.max(acctPeak, strategy.netprofit - acctBase)
+
+float acctFloor = math.min(0.0, acctPeak - mllInput)
+bool  forceFlat = false
+
+if inPeriod and not resetAcct
+    if strategy.netprofit - acctBase + worstOpen <= acctFloor
+        blown     += 1
+        resetAcct := true
+        dayLocked := true
+        forceFlat := true
+    else if strategy.position_size == 0 and strategy.netprofit - acctBase >= passInput
+        passed    += 1
+        resetAcct := true
+        dayLocked := true
+
+if dllInput > 0 and not dayLocked and strategy.netprofit - dayNet + worstOpen <= -dllInput
+    dayLocked := true
+    forceFlat := true
+
+// ─── Orders ─────────────────────────────────────────────────────────────────
+bool traded   = strategy.closedtrades + strategy.opentrades > tradeBase
+bool canEnter = rangeReady and inPeriod and widthOk and not traded and not dayLocked and strategy.position_size == 0 and closeMin < cutMin and closeMin < exitMin
+bool sizeOk   = not na(qty) and qty > 0
+
+if canEnter and not sizeOk and not dayCounted
+    skipped    += 1
+    dayCounted := true
+
+bool placeLong  = false
+bool placeShort = false
+
+if canEnter and sizeOk
+    if entryInput == "Stop order at range edge"
+        placeLong  := longOk
+        placeShort := shortOk
+        if placeLong
+            strategy.entry("Long", strategy.long, qty = qty, stop = rangeHigh + syminfo.mintick, oca_name = "ORB", oca_type = strategy.oca.cancel)
+        if placeShort
+            strategy.entry("Short", strategy.short, qty = qty, stop = rangeLow - syminfo.mintick, oca_name = "ORB", oca_type = strategy.oca.cancel)
+    else
+        placeLong  := longOk and close > rangeHigh
+        placeShort := shortOk and close < rangeLow
+        if placeLong
+            strategy.entry("Long", strategy.long, qty = qty)
+        if placeShort
+            strategy.entry("Short", strategy.short, qty = qty)
+else
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+
+// Relative (tick) exits are attached before the fill, so they also work on the entry bar.
+if rangeReady
+    strategy.exit("Long exit", from_entry = "Long", loss = stopTicks, profit = targetTicks)
+    strategy.exit("Short exit", from_entry = "Short", loss = stopTicks, profit = targetTicks)
+
+// The new-day and last-bar checks cover half days, where the exit time never prints.
+// newDay only matters for a carried position: on a regular-hours chart it is also the 09:30 bar.
+if forceFlat or closeMin >= exitMin or session.islastbar_regular or (newDay and strategy.position_size != 0)
+    strategy.cancel("Long")
+    strategy.cancel("Short")
+    strategy.close_all(comment = forceFlat ? "Risk limit" : "Time", immediately = true)
+
+// ─── Visuals ────────────────────────────────────────────────────────────────
+bool showRange = rangeReady and closeMin <= exitMin
+plot(showRange ? rangeHigh : na, "Range high", color = color.teal, style = plot.style_linebr, linewidth = 2)
+plot(showRange ? rangeLow : na, "Range low", color = color.red, style = plot.style_linebr, linewidth = 2)
+bgcolor(sawOpen and nyMin >= openMin and nyMin < rangeEnd ? color.new(color.blue, 90) : na, title = "Opening range")
+bgcolor(time >= lockInput ? color.new(color.orange, 95) : na, title = "Locked period")
+
+var table panel = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 20), border_width = 1)
+
+row(int r, string name, string value) =>
+    table.cell(panel, 0, r, name, text_color = color.silver, text_halign = text.align_left)
+    table.cell(panel, 1, r, value, text_color = color.white, text_halign = text.align_right)
+
+if barstate.islast
+    float winRate = strategy.closedtrades > 0 ? 100.0 * strategy.wintrades / strategy.closedtrades : 0.0
+    float pf      = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    row(0, "Period", periodInput)
+    row(1, "Stop / target", str.tostring(stopMult) + "x / " + str.tostring(targetMult) + "x")
+    row(2, "Trades / win %", str.tostring(strategy.closedtrades) + " / " + str.tostring(winRate, "#.#"))
+    row(3, "Profit factor", na(pf) ? "-" : str.tostring(pf, "#.##"))
+    row(4, "Net / max DD ($)", str.tostring(strategy.netprofit, "#") + " / " + str.tostring(strategy.max_drawdown, "#"))
+    row(5, "Accounts passed / blown", str.tostring(passed) + " / " + str.tostring(blown))
+    row(6, "Days skipped (risk too small)", str.tostring(skipped))
+
+// ─── Alerts ─────────────────────────────────────────────────────────────────
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    alert("ORB " + (strategy.position_size > 0 ? "long" : "short") + " filled on " + syminfo.ticker, alert.freq_once_per_bar)
