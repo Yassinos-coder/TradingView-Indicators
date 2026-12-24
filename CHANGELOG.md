@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `strategies/opening-range-breakout-strategy.pine` — Pine v6 Nasdaq opening range breakout with stop/target presets, fixed-risk sizing, a locked test period and an evaluation-account simulation. Not yet compiled or backtested in TradingView.
 - `strategies/vwap-trend-strategy.pine` — Pine v6 VWAP trend strategy after Zarattini & Aziz (SSRN 4631351), with buy/sell/exit alerts and optional buffer, midday pause, opening-range and daily-trend filters. Not yet compiled or backtested in TradingView.
 - `indicators/market-structure-bos-choch-daily-levels.pine` — BOS/CHoCH market structure with daily levels.
+- `TradePilot ATR Projection Levels Weekly Volatility Map.pine` — weekly ATR projection levels with reaction zones.
 
 ## [0.2.0] - 2026-05-22
 
